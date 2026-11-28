@@ -30,11 +30,20 @@ post /api/batches '{"borrower":"国泰君安","shares":150,"expected_arrival":"2
 post /api/batches '{"borrower":"招商证券","shares":300,"expected_arrival":"2027-01-22","recall_fee":900}'
 post /api/batches '{"borrower":"招商证券","shares":200,"expected_arrival":"2027-02-10","recall_fee":50}'
 
-say "4. 发函前试算：最低费用新增召回清单"
+say "4. 发函前试算：最低费用新增召回清单（未限额，已证实全局最优）"
 get /api/plan
 
-say "5. 发出召回函（批次 1、2、4、5、6）"
-post /api/recalls '{"batch_ids":[1,2,4,5,6]}'
+say "4b. 限额试算：最多 2 次覆盖核对（耗尽时 optimal_proven=false）"
+get '/api/plan?check_budget=2'
+
+say "4c. 限额试算：1024 次核对（预算充足，结果与未限额一致）"
+get '/api/plan?check_budget=1024'
+
+say "5. 发出召回函（批次 1、2、4、5、6），入账时按当前账面复核"
+post /api/recalls '{"batch_ids":[1,2,4,5,6],"verify":true}'
+
+say "5b. 重复复核同一批函：幂等空操作，复核仍只做一次覆盖核对"
+post /api/recalls '{"batch_ids":[1],"verify":true}'
 
 say "6. 发函后再试算：已发函批次免计新增费用"
 get /api/plan

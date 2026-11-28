@@ -8,7 +8,13 @@ depends on one borrower alone fails the stress test.
 
 from datetime import date, timedelta
 
-from app.planner import PlanBatch, PlanObligation, build_plan
+from app.planner import (
+    PlanBatch,
+    PlanObligation,
+    build_plan,
+    build_plan_budgeted,
+    evaluate_recall_selection,
+)
 
 D0 = date(2026, 12, 1)
 
@@ -213,3 +219,166 @@ def test_available_shares_reduce_the_letters_needed():
     assert result["feasible"] is True
     assert result["new_recalls"] == []
     assert result["new_fee_total"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Coverage-check budget and recall-time verification
+# ---------------------------------------------------------------------------
+
+
+def _four_borrower_case():
+    # Same shape as the API lifecycle test: 150 needed on day 10, book empty.
+    return {
+        "available_shares": 0,
+        "obligations": [obligation(1, 10, 150)],
+        "batches": [
+            batch(1, "A", 100, 2, 5),
+            batch(2, "B", 80, 3, 7),
+            batch(3, "C", 80, 4, 7),
+        ],
+    }
+
+
+def test_unbounded_plan_reports_checks_and_proven_optimum():
+    result = build_plan(**_four_borrower_case())
+    assert result["check_budget"] is None
+    assert result["checks_used"] >= 1
+    assert result["optimal_proven"] is True
+
+
+def test_budgeted_plan_never_exceeds_the_cap_and_marks_proven():
+    case = _four_borrower_case()
+    full = build_plan(**case)
+    bounded = build_plan_budgeted(check_budget=1024, **case)
+    assert bounded["check_budget"] == 1024
+    assert bounded["checks_used"] <= 1024
+    assert bounded["optimal_proven"] is True
+    assert bounded["new_recalls"] == full["new_recalls"]
+    assert bounded["new_fee_total"] == full["new_fee_total"]
+    assert bounded["projection"] == full["projection"]
+
+
+def test_exhausted_budget_returns_feasible_list_but_unproven():
+    case = _four_borrower_case()
+    full = build_plan(**case)
+    bounded = build_plan_budgeted(check_budget=2, **case)
+    # The all-letters set alone is guaranteed feasible as an incumbent.
+    assert bounded["feasible"] is True
+    assert bounded["checks_used"] <= 2
+    assert bounded["optimal_proven"] is False
+    # A bounded answer can never be cheaper than the proven global optimum.
+    assert bounded["new_fee_total"] >= full["new_fee_total"]
+    # And the returned list really is feasible on its own merits.
+    recheck = evaluate_recall_selection(
+        available_shares=case["available_shares"],
+        obligations=case["obligations"],
+        batches=case["batches"],
+        selected_batch_ids=bounded["new_recalls"],
+    )
+    assert recheck["feasible"] is True
+    assert recheck["checks_used"] == 1
+
+
+def test_budgeted_no_solution_matches_unbounded_report():
+    case = {
+        "available_shares": 0,
+        "obligations": [obligation(1, 5, 100)],
+        "batches": [batch(1, "A", 100, 6, 1), batch(2, "B", 100, 6, 1)],
+    }
+    full = build_plan(**case)
+    bounded = build_plan_budgeted(check_budget=2, **case)
+    assert full["feasible"] is False and bounded["feasible"] is False
+    assert bounded["optimal_proven"] is None
+    assert bounded["checks_used"] == 1
+    assert bounded["no_solution"] == full["no_solution"]
+
+
+def test_budgeted_empty_calendar_is_proven_without_checks():
+    result = build_plan_budgeted(
+        check_budget=2,
+        available_shares=10,
+        obligations=[],
+        batches=[batch(1, "A", 50, 1, 1)],
+    )
+    assert result["feasible"] is True
+    assert result["checks_used"] == 0
+    assert result["optimal_proven"] is True
+
+
+def test_budget_below_one_never_fabricates_a_no_solution():
+    # The HTTP layer rejects budgets < 2, but the planner itself must stay
+    # honest when not even one check can run: return an unproven candidate
+    # list instead of claiming no solution.
+    result = build_plan_budgeted(
+        check_budget=0,
+        available_shares=0,
+        obligations=[obligation(1, 5, 100)],
+        batches=[batch(1, "A", 100, 6, 1), batch(2, "B", 100, 6, 1)],
+    )
+    assert result["feasible"] is True
+    assert result["optimal_proven"] is False
+    assert result["checks_used"] == 0
+
+    no_candidate = build_plan_budgeted(
+        check_budget=0,
+        available_shares=0,
+        obligations=[obligation(1, 5, 100)],
+        batches=[],
+    )
+    assert no_candidate["feasible"] is True
+    assert no_candidate["optimal_proven"] is False
+
+
+def test_evaluate_recall_selection_accepts_a_robust_commit():
+    result = evaluate_recall_selection(
+        available_shares=0,
+        obligations=[obligation(1, 10, 150)],
+        batches=[
+            batch(1, "A", 100, 2, 5),
+            batch(2, "B", 80, 3, 7),
+            batch(3, "C", 80, 4, 7),
+        ],
+        selected_batch_ids=[1, 2, 3],
+    )
+    assert result["feasible"] is True
+    assert result["checks_used"] == 1
+    assert sorted(result["already_recalled"]) == [1, 2, 3]
+    assert result["shortfalls"] == []
+    # Receipt projection is produced from the checked state, no extra check.
+    assert result["projection"][0]["buffer"] >= 0
+
+
+def test_evaluate_recall_selection_rejects_single_borrower_dependence():
+    # One borrower for 150 shares: its default leaves nothing, so the commit
+    # must be rejected even though the all-arrive view looks fine.
+    result = evaluate_recall_selection(
+        available_shares=0,
+        obligations=[obligation(1, 10, 150)],
+        batches=[
+            batch(1, "A", 80, 2, 1),
+            batch(2, "A", 70, 3, 1),
+        ],
+        selected_batch_ids=[1, 2],
+    )
+    assert result["feasible"] is False
+    assert result["checks_used"] == 1
+    assert result["shortfalls"][0]["gap"] == 150
+    assert result["shortfalls"][0]["worst_case_failed_borrower"] == "A"
+    assert result["projection"] == []
+
+
+def test_evaluate_recall_selection_keeps_already_recalled_batches_fixed():
+    # Batch 1 is already committed; the new letter for batch 2 must be enough
+    # on top of it, and the fixed batch must not be charged again.
+    result = evaluate_recall_selection(
+        available_shares=0,
+        obligations=[obligation(1, 5, 100)],
+        batches=[
+            batch(1, "A", 100, 1, 99, status="recalled"),
+            batch(2, "B", 100, 1, 7),
+        ],
+        selected_batch_ids=[2],
+    )
+    assert result["feasible"] is True
+    assert sorted(result["already_recalled"]) == [1, 2]
+    assert result["new_fee_total"] == 0  # receipts never re-charge fees

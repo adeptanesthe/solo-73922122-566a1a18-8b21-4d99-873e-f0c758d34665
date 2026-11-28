@@ -6,14 +6,22 @@ import sqlite3
 from contextlib import asynccontextmanager
 from datetime import date
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__, db
-from .planner import PlanBatch, PlanObligation, build_plan
+from .planner import (
+    PlanBatch,
+    PlanObligation,
+    build_plan,
+    build_plan_budgeted,
+    evaluate_recall_selection,
+)
 from .schemas import (
     MAX_BATCHES,
+    MAX_CHECK_BUDGET,
     MAX_OBLIGATIONS,
+    MIN_CHECK_BUDGET,
     BatchCreate,
     BatchOut,
     BookOut,
@@ -150,7 +158,9 @@ def add_batch(payload: BatchCreate) -> BatchOut:
         return _batch_out(row)
 
 
-def _plan_dict(connection: sqlite3.Connection) -> dict:
+def _plan_dict(
+    connection: sqlite3.Connection, check_budget: int | None = None
+) -> dict:
     book = _require_book(connection)
     obligations = [
         PlanObligation(
@@ -173,11 +183,19 @@ def _plan_dict(connection: sqlite3.Connection) -> dict:
         for row in db.list_batches(connection)
         if row["status"] != "arrived"
     ]
-    plan = build_plan(
-        available_shares=book["available_shares"],
-        obligations=obligations,
-        batches=batches,
-    )
+    if check_budget is None:
+        plan = build_plan(
+            available_shares=book["available_shares"],
+            obligations=obligations,
+            batches=batches,
+        )
+    else:
+        plan = build_plan_budgeted(
+            available_shares=book["available_shares"],
+            obligations=obligations,
+            batches=batches,
+            check_budget=check_budget,
+        )
     by_id = {batch.id: batch for batch in batches}
     plan["new_recall_letters"] = [
         {
@@ -193,14 +211,32 @@ def _plan_dict(connection: sqlite3.Connection) -> dict:
 
 
 @app.get("/api/plan", response_model=PlanOut)
-def get_plan() -> PlanOut:
+def get_plan(
+    check_budget: int | None = Query(
+        default=None,
+        ge=MIN_CHECK_BUDGET,
+        le=MAX_CHECK_BUDGET,
+        description=(
+            "覆盖核对次数上限（含剪枝核对），取值 2～1024；"
+            "不传则执行未限额的完整试算"
+        ),
+    ),
+) -> PlanOut:
     with db.read_transaction() as connection:
-        return PlanOut.model_validate(_plan_dict(connection))
+        return PlanOut.model_validate(_plan_dict(connection, check_budget))
 
 
 @app.post("/api/recalls", response_model=PlanOut)
 def send_recalls(payload: RecallRequest) -> PlanOut:
-    """Commit the chosen letters.  Re-sending an already committed letter is a no-op."""
+    """Commit the chosen letters.  Re-sending an already committed letter is a no-op.
+
+    With ``verify=true`` the commit is first re-checked against the current
+    book under the single-borrower-default rule.  If any due date would still
+    be short after the letters are counted, the whole request is rejected and
+    nothing is written.  On success the returned trial balance is built from
+    the same projection state that passed the check, so verification and the
+    receipt together consume exactly one coverage check.
+    """
     batch_ids = list(dict.fromkeys(payload.batch_ids))
     with db.write_transaction() as connection:
         _require_book(connection)
@@ -211,6 +247,23 @@ def send_recalls(payload: RecallRequest) -> PlanOut:
                     status_code=409,
                     detail=f"批次 {row['id']} 已到账，无需也不能再发召回函",
                 )
+
+        if payload.verify:
+            verification = _verify_selection(connection, rows)
+            if not verification["feasible"]:
+                # Whole batch is returned: raise before any write, so the
+                # rollback leaves the book and batch statuses untouched.
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "message": (
+                            "复核未通过：计入所选批次后仍有到期日缺券，"
+                            "整批退回，账面不变"
+                        ),
+                        "shortfalls": verification["shortfalls"],
+                    },
+                )
+
         timestamp = db.now_iso()
         for row in rows:
             if row["status"] == "pending":
@@ -223,7 +276,63 @@ def send_recalls(payload: RecallRequest) -> PlanOut:
                     (timestamp, row["id"]),
                 )
         connection.execute("UPDATE book SET updated_at = ? WHERE id = 1", (db.now_iso(),))
+
+        if payload.verify:
+            return PlanOut.model_validate(verification)
         return PlanOut.model_validate(_plan_dict(connection))
+
+
+def _verify_selection(
+    connection: sqlite3.Connection, requested_rows: list[sqlite3.Row]
+) -> dict:
+    """Run the single coverage check behind a ``verify=true`` recall commit."""
+    book = db.get_book(connection)
+    obligations = [
+        PlanObligation(
+            id=row["id"],
+            due_date=date.fromisoformat(row["due_date"]),
+            shares=row["shares"],
+        )
+        for row in db.list_obligations(connection)
+        if row["status"] == "open"
+    ]
+    batches = [
+        PlanBatch(
+            id=row["id"],
+            borrower=row["borrower"],
+            shares=row["shares"],
+            expected_arrival=date.fromisoformat(row["expected_arrival"]),
+            recall_fee=row["recall_fee"],
+            status=row["status"],
+        )
+        for row in db.list_batches(connection)
+        if row["status"] != "arrived"
+    ]
+    selected_ids = [row["id"] for row in requested_rows]
+    verification = evaluate_recall_selection(
+        available_shares=book["available_shares"],
+        obligations=obligations,
+        batches=batches,
+        selected_batch_ids=selected_ids,
+    )
+    by_id = {batch.id: batch for batch in batches}
+    verification["new_recall_letters"] = [
+        {
+            "batch_id": batch_id,
+            "borrower": by_id[batch_id].borrower,
+            "shares": by_id[batch_id].shares,
+            "expected_arrival": by_id[batch_id].expected_arrival,
+            "recall_fee": by_id[batch_id].recall_fee,
+        }
+        for batch_id in verification["new_recalls"]
+    ]
+    # Shortfalls leave the planner as date objects; serialise them for the
+    # 409 body and strip the planner-only key from the PlanOut payload.
+    verification["shortfalls"] = [
+        {**row, "due_date": row["due_date"].isoformat()}
+        for row in verification["shortfalls"]
+    ]
+    return verification
 
 
 def _get_batch_or_404(connection: sqlite3.Connection, batch_id: int) -> sqlite3.Row:

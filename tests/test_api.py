@@ -278,3 +278,162 @@ def test_unknown_ids_return_404(client):
         ).status_code
         == 404
     )
+
+
+# ---------------------------------------------------------------------------
+# check_budget on GET /api/plan and verify on POST /api/recalls
+# ---------------------------------------------------------------------------
+
+
+def test_plan_check_budget_validation(client):
+    setup_book(client)
+    assert client.get("/api/plan?check_budget=1").status_code == 422
+    assert client.get("/api/plan?check_budget=1025").status_code == 422
+    assert client.get("/api/plan?check_budget=abc").status_code == 422
+    ok = client.get("/api/plan?check_budget=2")
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["check_budget"] == 2
+    assert body["checks_used"] <= 2
+    assert body["optimal_proven"] is True
+
+
+def test_budgeted_plan_matches_full_plan_when_budget_is_generous(client):
+    setup_book(client, on_hand_shares=0)
+    ids = [
+        add_batch(client, "A", 100, "2026-12-02", 5),
+        add_batch(client, "B", 80, "2026-12-03", 7),
+        add_batch(client, "C", 80, "2026-12-04", 7),
+    ]
+    add_obligation(client, "2026-12-10", 150)
+    full = client.get("/api/plan").json()
+    bounded = client.get("/api/plan?check_budget=1024").json()
+    assert bounded["new_recalls"] == full["new_recalls"] == ids
+    assert bounded["new_fee_total"] == full["new_fee_total"] == 19
+    assert bounded["optimal_proven"] is True
+    assert bounded["checks_used"] <= 1024
+    assert full["check_budget"] is None
+    assert full["optimal_proven"] is True
+    assert full["checks_used"] >= 1
+
+
+def test_exhausted_budget_flags_unproven_but_keeps_a_feasible_list(client):
+    setup_book(client)
+    add_batch(client, "A", 100, "2026-12-02", 5)
+    add_batch(client, "B", 80, "2026-12-03", 7)
+    add_batch(client, "C", 80, "2026-12-04", 7)
+    add_obligation(client, "2026-12-10", 150)
+    body = client.get("/api/plan?check_budget=2").json()
+    assert body["feasible"] is True
+    assert body["checks_used"] <= 2
+    assert body["optimal_proven"] is False
+    # The returned letters must themselves survive the verify re-check.
+    verify = client.post(
+        "/api/recalls", json={"batch_ids": body["new_recalls"], "verify": True}
+    )
+    assert verify.status_code == 200, verify.text
+    assert verify.json()["checks_used"] == 1
+
+
+def test_verify_rejects_fragile_commit_and_leaves_the_book_untouched(client):
+    setup_book(client)
+    first = add_batch(client, "A", 80, "2026-12-02", 1)
+    second = add_batch(client, "A", 70, "2026-12-03", 1)
+    add_obligation(client, "2026-12-10", 150)
+
+    response = client.post(
+        "/api/recalls", json={"batch_ids": [first, second], "verify": True}
+    )
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["shortfalls"][0]["gap"] == 150
+
+    # Whole batch returned: statuses and book are unchanged.
+    state = client.get("/api/state").json()
+    assert {batch["status"] for batch in state["batches"]} == {"pending"}
+    assert state["book"]["available_shares"] == 0
+
+
+def test_verify_passes_and_returns_post_letter_trial_with_one_check(client):
+    setup_book(client)
+    first = add_batch(client, "A", 100, "2026-12-02", 5)
+    second = add_batch(client, "B", 80, "2026-12-03", 7)
+    third = add_batch(client, "C", 80, "2026-12-04", 7)
+    add_obligation(client, "2026-12-10", 150)
+
+    response = client.post(
+        "/api/recalls",
+        json={"batch_ids": [first, second, third], "verify": True},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    # Verification and receipt share a single coverage check.
+    assert body["checks_used"] == 1
+    assert sorted(body["already_recalled"]) == [first, second, third]
+    assert body["new_recalls"] == []
+    assert body["projection"][0]["buffer"] >= 0
+
+    state = client.get("/api/state").json()
+    assert {batch["status"] for batch in state["batches"]} == {"recalled"}
+
+    # Re-verifying the same letters is an idempotent no-op and still feasible.
+    again = client.post(
+        "/api/recalls", json={"batch_ids": [first], "verify": True}
+    )
+    assert again.status_code == 200
+    assert again.json()["checks_used"] == 1
+
+
+def test_verify_defaults_to_false_and_keeps_legacy_behavior(client):
+    setup_book(client)
+    first = add_batch(client, "A", 80, "2026-12-02", 1)
+    second = add_batch(client, "A", 70, "2026-12-03", 1)
+    add_obligation(client, "2026-12-10", 150)
+
+    # Without verify even a fragile commit is accepted exactly as before.
+    response = client.post("/api/recalls", json={"batch_ids": [first, second]})
+    assert response.status_code == 200
+    state = client.get("/api/state").json()
+    assert {batch["status"] for batch in state["batches"]} == {"recalled"}
+
+
+def test_book_change_between_plan_and_verify_is_rechecked(client):
+    setup_book(client, on_hand_shares=100)
+    first = add_batch(client, "A", 100, "2026-12-02", 5)
+    second = add_batch(client, "B", 100, "2026-12-03", 5)
+    add_obligation(client, "2026-12-10", 150)
+
+    # Correct the book down from 100 to zero.  Now a single recall depends on
+    # one borrower: that borrower's default leaves nothing against the 150
+    # requirement, so the fresh verification must reject it.
+    client.put("/api/book", json={"symbol": "600000", "on_hand_shares": 0})
+    rejected = client.post(
+        "/api/recalls", json={"batch_ids": [first], "verify": True}
+    )
+    assert rejected.status_code == 409
+    assert client.get("/api/state").json()["book"]["available_shares"] == 0
+
+    # Two independent borrowers survive any single default (100 >= ... no:
+    # 200 - 100 = 100 < 150), so make each side large enough instead.
+    accepted = client.post(
+        "/api/recalls", json={"batch_ids": [first, second], "verify": True}
+    )
+    assert accepted.status_code == 409
+    # Add a third independent borrower so losing any one still leaves 200.
+    third = add_batch(client, "C", 100, "2026-12-04", 5)
+    accepted = client.post(
+        "/api/recalls", json={"batch_ids": [first, second, third], "verify": True}
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["checks_used"] == 1
+
+
+def test_budgeted_no_solution_still_reports_gaps(client):
+    setup_book(client, on_hand_shares=10)
+    add_batch(client, "A", 50, "2026-12-02", 1)
+    add_batch(client, "B", 60, "2026-12-03", 1)
+    add_obligation(client, "2026-12-02", 100)
+    body = client.get("/api/plan?check_budget=2").json()
+    assert body["feasible"] is False
+    assert body["optimal_proven"] is None
+    assert body["no_solution"]["dates"][0]["gap"] > 0
